@@ -168,10 +168,14 @@ class Bot:
             return -1
 
     def flatten(self, reason: str) -> None:
+        # Venue caps each order at 25% of equity, so exit in chunks.
         for p in self.positions():
             qty = float(p["qty"])
             side = "sell" if qty > 0 else "buy"
-            self.order(p["symbol"], side, qty=abs(qty))
+            chunks = 5
+            for _ in range(chunks):
+                self.order(p["symbol"], side, qty=abs(qty) / chunks)
+                time.sleep(3)
         log(f"FLATTEN ({reason})")
         time.sleep(8)
 
@@ -280,7 +284,8 @@ class Bot:
                 return
             self.state.update(coin=sym, entry_equity=eq, peak=eq)
             self.save()
-            for frac in (0.30, 0.30, 0.30):  # 3 tranches, ~90% equity
+            # Venue caps each order at 25% of equity: 4 x 22% tranches.
+            for frac in (0.22, 0.22, 0.22, 0.22):  # ~88% equity
                 self.order(sym, "buy", notional=eq * frac)
                 time.sleep(4)
 
