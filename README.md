@@ -13,11 +13,13 @@ sitting in cash: it is a small number of high-conviction trades with
 an explicit stopping rule.
 
 - **Signal** — Kraken public OHLC (the venue predicted.gg marks crypto
-  from) over 20 liquid coins; score blends 30m / 1h / 4h momentum,
-  lightly volatility-normalised. Trade only the strongest coin, only
-  when the score clears a conviction threshold.
-- **Sizing** — three tranches to roughly 90% of equity in that one
-  jumpy coin. Few trades, large size.
+  from) over the liquid coins; score blends 30m / 1h / 4h momentum,
+  lightly volatility-normalised. The venue caps each order at 25% of
+  equity and 10% of last-minute volume and spot is cash-only long,
+  so size goes into BTC/ETH (the only coins that can take it), only
+  when momentum clears a conviction threshold; otherwise stay cash.
+- **Sizing** — cap-aware tranches to roughly 88% of equity in BTC/ETH.
+  Few decisions, large size, 0.1% taker fee accounted in the target.
 - **Stopping** — flatten and stop once profit beats the live #1
   (converted to required single-split profit, +20–25% margin, $300
   floor); trailing lock after +$180 peak; hard stop −$180 per attempt

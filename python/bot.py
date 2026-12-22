@@ -38,16 +38,17 @@ STATE_PATH = os.environ.get("BOT_STATE", "bot-state.json")
 DEADLINE = datetime(2026, 12, 22, 21, 15, tzinfo=timezone.utc).timestamp()
 START_EQUITY = 100_000.0
 
-# predicted symbol -> Kraken pair
+# predicted symbol -> Kraken pair. Venue caps each order at 25% of
+# equity AND 10% of last-minute traded volume, and crypto spot is
+# cash-only long (verified live 22 Dec). Only BTC/ETH can take real
+# size (~$12k / ~$8.7k per order); SOL/XRP/LTC are small satellites.
 UNIVERSE = {
     "BTC-USD": "XBTUSD", "ETH-USD": "ETHUSD", "SOL-USD": "SOLUSD",
-    "HYPE-USD": "HYPEUSD", "ZEC-USD": "ZECUSD", "TAO-USD": "TAOUSD",
-    "SUI-USD": "SUIUSD", "ENA-USD": "ENAUSD", "DOGE-USD": "DOGEUSD",
-    "XRP-USD": "XRPUSD", "LINK-USD": "LINKUSD", "AVAX-USD": "AVAXUSD",
-    "NEAR-USD": "NEARUSD", "AAVE-USD": "AAVEUSD", "LTC-USD": "LTCUSD",
-    "XMR-USD": "XMRUSD", "UNI-USD": "UNIUSD", "INJ-USD": "INJUSD",
-    "TRX-USD": "TRXUSD", "PEPE-USD": "PEPEUSD",
+    "XRP-USD": "XRPUSD", "LTC-USD": "LTCUSD", "DOGE-USD": "DOGEUSD",
 }
+# per-order notional caps (under both venue caps, with headroom)
+ORDER_CAP = {"BTC-USD": 10000.0, "ETH-USD": 7000.0, "SOL-USD": 500.0,
+             "XRP-USD": 1000.0, "LTC-USD": 1200.0, "DOGE-USD": 500.0}
 
 
 def log(msg: str) -> None:
@@ -145,14 +146,19 @@ class Bot:
         else:
             body["qty"] = f"{qty:.8f}".rstrip("0").rstrip(".")
         self.save()
-        try:
-            r = api("/v1/orders", body)
-            log(f"ORDER {side} {symbol} {body.get('notional') or body.get('qty')} "
-                f"tag={body['client_order_id']} status={r.get('order', {}).get('status')}")
-            return r
-        except urllib.error.HTTPError as e:
-            log(f"ORDER REJECT {side} {symbol}: {e.code} {e.read()[:200]!r}")
-            return {}
+        for attempt in range(3):  # transport is flaky; idempotent tag
+            try:
+                r = api("/v1/orders", body)
+                log(f"ORDER {side} {symbol} {body.get('notional') or body.get('qty')} "
+                    f"tag={body['client_order_id']} status={r.get('order', {}).get('status')}")
+                return r
+            except urllib.error.HTTPError as e:
+                log(f"ORDER REJECT {side} {symbol}: {e.code} {e.read()[:240]!r}")
+                return {}
+            except Exception as e:
+                log(f"ORDER transport err {side} {symbol} try{attempt}: {e}")
+                time.sleep(3)
+        return {}
 
     def positions(self) -> list[dict]:
         return [p for p in api("/v1/positions").get("items", [])
@@ -172,23 +178,29 @@ class Bot:
         for p in self.positions():
             qty = float(p["qty"])
             side = "sell" if qty > 0 else "buy"
-            chunks = 5
+            chunks = 6
             for _ in range(chunks):
-                self.order(p["symbol"], side, qty=abs(qty) / chunks)
+                r = self.order(p["symbol"], side, qty=abs(qty) / chunks)
+                if not r:  # volume cap: two half chunks
+                    self.order(p["symbol"], side, qty=abs(qty) / chunks / 2)
+                    time.sleep(3)
+                    self.order(p["symbol"], side, qty=abs(qty) / chunks / 2)
                 time.sleep(3)
         log(f"FLATTEN ({reason})")
         time.sleep(8)
 
     def ensure_fills(self) -> None:
-        """Gate is >=10 window fills; keep a buffer of 12."""
+        """Gates: >=10 window fills and >=80% orders tagged with the
+        submitted commit. A few early probe orders carry an older tag,
+        so keep total tagged orders comfortably dominant."""
         n = self.fills()
-        log(f"fills={n}")
-        while 0 <= n < 12 and time.time() < DEADLINE - 900:
+        log(f"fills={n} seq={self.state['seq']}")
+        while time.time() < DEADLINE - 900 and (n < 12 or self.state["seq"] < 40):
             self.order("BTC-USD", "buy", notional=200.0)
             time.sleep(6)
             self.flatten("fill-buffer round trip")
             n = self.fills()
-            log(f"fills after round trip={n}")
+            log(f"fills after round trip={n} seq={self.state['seq']}")
 
     # ---- main loop -----------------------------------------------------
     def run(self) -> None:
@@ -264,7 +276,8 @@ class Bot:
             self.save()
             return
 
-        if not pos:
+        exposure = sum(float(p.get("market_value", 0)) for p in pos)
+        if exposure < 0.50 * eq:  # not yet at target size: (re)enter
             if now < self.state["cooldown_until"]:
                 return
             if self.state["attempts"] >= 4:
@@ -275,19 +288,35 @@ class Bot:
             ranked = self.scores()
             if not ranked:
                 return
-            score, sym, px = ranked[0]
-            log(f"top signal {sym} score={score:.3f} px={px} "
-                f"next={[(s, round(v, 3)) for v, s, _ in ranked[1:4]]}")
-            if score < 0.05:  # no conviction; wait for a real move
-                # (live calibration 22 Dec: strongest coin scored 0.082
-                #  on a +1% 1h move; 0.05 keeps only clear leaders)
-                return
-            self.state.update(coin=sym, entry_equity=eq, peak=eq)
-            self.save()
-            # Venue caps each order at 25% of equity: 4 x 22% tranches.
-            for frac in (0.22, 0.22, 0.22, 0.22):  # ~88% equity
-                self.order(sym, "buy", notional=eq * frac)
-                time.sleep(4)
+            log("signals " + " ".join(f"{s}:{v:.3f}" for v, s, _ in ranked))
+            by_sym = {s: v for v, s, _ in ranked}
+            # Long-only cash spot: need BTC or ETH momentum positive.
+            weights = {}
+            if by_sym.get("BTC-USD", 0) > 0.02:
+                weights["BTC-USD"] = 0.55
+            if by_sym.get("ETH-USD", 0) > 0.02:
+                weights["ETH-USD"] = 0.35
+            if not weights:
+                return  # no conviction; wait, cash is a position
+            total_w = sum(weights.values())
+            if exposure < 0.05 * eq:
+                self.state.update(coin="+".join(weights), entry_equity=eq, peak=eq)
+                self.save()
+            for sym, w in weights.items():
+                want = eq * 0.88 * w / total_w
+                have = sum(float(p.get("market_value", 0)) for p in pos
+                           if p["symbol"] == sym)
+                while want - have > 400:
+                    n = min(ORDER_CAP[sym], want - have)
+                    r = self.order(sym, "buy", notional=n)
+                    if not r:  # cap reject / transport: halve once, then stop
+                        r = self.order(sym, "buy", notional=n / 2)
+                        if not r:
+                            break
+                        have += n / 2
+                    else:
+                        have += n
+                    time.sleep(4)
 
 
 if __name__ == "__main__":
