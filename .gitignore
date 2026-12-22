@@ -1,0 +1,4 @@
+bot-state.json
+*.log
+__pycache__/
+.env
